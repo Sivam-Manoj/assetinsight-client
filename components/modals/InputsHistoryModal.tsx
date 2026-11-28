@@ -6,8 +6,8 @@ import {
   Cloud,
   FileText,
   HardDrive,
-  HelpCircle,
   History,
+  Info,
   ListChecks,
   Trash2,
   X,
@@ -150,14 +150,16 @@ function DraftsDialog({ onClose, onLoadInput, formType, userId }: Omit<Props, "i
     return () => { active = false; };
   }, [formType, isCurrent, userId]);
 
-  const acknowledgeStorageNotice = () => {
+  useEffect(() => {
+    if (!showStorageNotice) return;
     try {
       window.localStorage.setItem(DRAFT_STORAGE_NOTICE_KEY, "seen");
     } catch {
-      // Closing the notice must not depend on localStorage availability.
+      // Privacy modes may disable storage, so show the notice again next time.
     }
-    setShowStorageNotice(false);
-  };
+  }, [showStorageNotice]);
+
+  const closeStorageNotice = () => setShowStorageNotice(false);
 
   const forgetSelection = (key: string) => {
     setSelected((current) => {
@@ -508,13 +510,14 @@ function DraftsDialog({ onClose, onLoadInput, formType, userId }: Omit<Props, "i
         <div className={styles.headerActions}>
           <button
             type="button"
-            className={`app-button ${styles.helpButton}`}
+            className={styles.helpLink}
             onClick={() => setShowStorageNotice(true)}
             disabled={deleting !== null || bulkDeleting}
-            aria-label="How draft storage works"
+            aria-label="How drafts are saved"
+            aria-haspopup="dialog"
           >
-            <HelpCircle size={17} aria-hidden />
-            <span>How drafts work</span>
+            <Info size={16} aria-hidden />
+            <span>How drafts are saved</span>
           </button>
           <button
             type="button"
@@ -956,7 +959,7 @@ function DraftsDialog({ onClose, onLoadInput, formType, userId }: Omit<Props, "i
           className={styles.noticeBackdrop}
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) acknowledgeStorageNotice();
+            if (event.target === event.currentTarget) closeStorageNotice();
           }}
         >
           <section
@@ -977,7 +980,7 @@ function DraftsDialog({ onClose, onLoadInput, formType, userId }: Omit<Props, "i
               <button
                 type="button"
                 className="app-button app-button--icon"
-                onClick={acknowledgeStorageNotice}
+                onClick={closeStorageNotice}
                 aria-label="Close draft storage information"
               >
                 <X size={18} aria-hidden />
@@ -1035,7 +1038,7 @@ function DraftsDialog({ onClose, onLoadInput, formType, userId }: Omit<Props, "i
               <button
                 type="button"
                 className="app-button app-button--primary"
-                onClick={acknowledgeStorageNotice}
+                onClick={closeStorageNotice}
                 autoFocus
               >
                 Got it
