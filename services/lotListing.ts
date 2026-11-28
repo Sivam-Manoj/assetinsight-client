@@ -1,5 +1,5 @@
-import API from "@/lib/api";
-import { assertAuthSessionCurrent, captureAuthSession, isAuthSessionCurrent } from "@/lib/auth-storage";
+import API, { type RetriableAxiosConfig } from "@/lib/api";
+import { assertAuthSessionCurrent, captureAuthSession, isAuthSessionCurrent, type AuthSessionSnapshot } from "@/lib/auth-storage";
 import type { AxiosProgressEvent } from "axios";
 import type { ReportWorkflowStage } from "./assets";
 import { isUploadSessionUnsupportedError, uploadReportFilesDirectToR2 } from "./directUpload";
@@ -252,6 +252,81 @@ export async function uploadLotListingPreviewLotImages(
         onProgress(Math.min(100, Math.round((event.loaded * 100) / event.total)));
       },
     }
+  );
+  return response.data;
+}
+
+/** Largest video a preview accepts; the server enforces the same limit. */
+export const PREVIEW_LOT_VIDEO_MAX_BYTES = 500 * 1024 * 1024;
+export const PREVIEW_LOT_VIDEO_MAX_FILES = 5;
+export const PREVIEW_LOT_VIDEO_ACCEPT = "video/mp4,video/quicktime,video/x-m4v,.mp4,.m4v,.mov";
+
+export const isPreviewLotVideoFile = (file: File) =>
+  ["video/mp4", "video/quicktime", "video/x-m4v"].includes(file.type.toLowerCase()) ||
+  /\.(mp4|m4v|mov)$/i.test(file.name);
+
+export type LotListingVideoMutationResponse = {
+  message: string;
+  data: {
+    preview_data: any;
+    preview_files?: LotListingPreviewFiles;
+    files?: LotListingPreviewFiles;
+    videoUrls?: string[];
+    video_count?: number;
+    added?: Array<{ url: string; name: string } | string>;
+    duplicatesSkipped?: number;
+    lotIndex?: number;
+    files_generating?: boolean;
+    files_regenerating?: boolean;
+  };
+  files_regeneration_queued?: boolean;
+};
+
+export async function uploadLotListingPreviewLotVideos(
+  id: string,
+  lotKey: string | number,
+  files: File[],
+  previewData: any,
+  onProgress: (progress: number) => void,
+  session: AuthSessionSnapshot,
+  signal: AbortSignal,
+): Promise<LotListingVideoMutationResponse> {
+  const formData = new FormData();
+  files.forEach((file) => formData.append("videos", file));
+  if (previewData) {
+    formData.append("preview_data", JSON.stringify(previewData));
+  }
+
+  const config: RetriableAxiosConfig = {
+    _authSession: session,
+    signal,
+    headers: { "Content-Type": "multipart/form-data" },
+    timeout: 30 * 60 * 1000,
+    onUploadProgress: (event) => {
+      if (!event.total) return;
+      onProgress(Math.min(100, Math.round((event.loaded * 100) / event.total)));
+    },
+  };
+  const response = await API.post<LotListingVideoMutationResponse>(
+    `/lot-listing/${encodeURIComponent(id)}/preview/lots/${encodeURIComponent(String(lotKey))}/videos`,
+    formData,
+    config,
+  );
+  return response.data;
+}
+
+export async function removeLotListingPreviewLotVideo(
+  id: string,
+  lotKey: string | number,
+  url: string,
+  previewData: any,
+  session: AuthSessionSnapshot,
+): Promise<LotListingVideoMutationResponse> {
+  const config: RetriableAxiosConfig = { _authSession: session };
+  const response = await API.post<LotListingVideoMutationResponse>(
+    `/lot-listing/${encodeURIComponent(id)}/preview/lots/${encodeURIComponent(String(lotKey))}/videos/remove`,
+    { url, ...(previewData ? { preview_data: previewData } : {}) },
+    config,
   );
   return response.data;
 }

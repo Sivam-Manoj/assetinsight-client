@@ -1,17 +1,25 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Save, AlertCircle, Image, RefreshCw, Download, Printer, Upload } from "lucide-react";
+import { Save, AlertCircle, Image, RefreshCw, Download, Printer, Upload, Video } from "lucide-react";
 import { toast } from "@/components/ui/toast";
 import {
   getLotListingPreview,
   getLotListingSubmittedPreview,
   uploadLotListingPreviewLotImages,
+  uploadLotListingPreviewLotVideos,
+  removeLotListingPreviewLotVideo,
+  isPreviewLotVideoFile,
+  PREVIEW_LOT_VIDEO_ACCEPT,
+  PREVIEW_LOT_VIDEO_MAX_BYTES,
+  PREVIEW_LOT_VIDEO_MAX_FILES,
   submitLotListingForApproval,
   resubmitLotListing,
   type LotListing,
   type LotListingLot,
+  type LotListingVideoMutationResponse,
 } from "@/services/lotListing";
+import { captureAuthSession, isAuthSessionCurrent, type AuthSessionSnapshot } from "@/lib/auth-storage";
 import { SAVE_PREVIEW_TITLE } from "@/lib/previewSave";
 import { mergeSubmittedPreviewData } from "@/lib/previewSaveMerge";
 import { getAssetCategorySpecs, type AssetCategorySpec } from "@/services/assets";
@@ -89,6 +97,15 @@ const getLotDisplayNumber = (lot: any, index: number) => {
   return String(index + 1);
 };
 
+const getVideoLotKey = (lot: LotListingLot & { id?: string; _id?: string }, index: number) =>
+  String(lot.lot_id || lot.id || lot._id || lot.lot_number || index);
+
+function getLotVideoUrls(lot?: LotListingLot): string[] {
+  return Array.isArray(lot?.video_urls)
+    ? [...new Set(lot.video_urls.filter((url) => typeof url === "string" && url.trim()).map((url) => url.trim()))]
+    : [];
+}
+
 const parseEstimatedValue = (value: unknown) => {
   const parsed = Number(String(value ?? "").replace(/[^0-9.-]+/g, ""));
   return Number.isFinite(parsed) ? parsed : 0;
@@ -122,6 +139,8 @@ export default function LotListingPreviewModal({
   const previewDataRef = useRef<any>(null);
   previewDataRef.current = previewData;
   const loadRequestRef = useRef(0);
+  const loadedPreviewSession = useRef<AuthSessionSnapshot | null>(null);
+  const videoUpload = useRef<AbortController | null>(null);
   const previewContextRef = useRef("");
   previewContextRef.current = JSON.stringify([
     reportId,
@@ -141,6 +160,9 @@ export default function LotListingPreviewModal({
   } = useExclusivePreviewMutation();
   const [imageUrls, setImageUrls] = useState<string[]>([]);
   const [uploadingLotKey, setUploadingLotKey] = useState<string | null>(null);
+  const [uploadingVideoLotKey, setUploadingVideoLotKey] = useState<string | null>(null);
+  const [videoUploadProgress, setVideoUploadProgress] = useState<number | null>(null);
+  const [removingVideoUrl, setRemovingVideoUrl] = useState<string | null>(null);
   const [previewFiles, setPreviewFiles] = useState<any>(null);
   const [categorySpecs, setCategorySpecs] = useState<AssetCategorySpec[]>([]);
   const [galleryLotImages, setGalleryLotImages] = useState<LotGalleryState | null>(null);
@@ -175,6 +197,7 @@ export default function LotListingPreviewModal({
     }
     return () => {
       loadRequestRef.current += 1;
+      videoUpload.current?.abort();
     };
   }, [isOpen, reportId, isResubmitMode]);
 
@@ -215,6 +238,8 @@ export default function LotListingPreviewModal({
 
   const loadPreviewData = async () => {
     setGalleryLotImages(null);
+    loadedPreviewSession.current = null;
+    const session = captureAuthSession();
     const requestId = loadRequestRef.current + 1;
     loadRequestRef.current = requestId;
     try {
@@ -223,7 +248,8 @@ export default function LotListingPreviewModal({
         loadLotListingPreview(reportId),
         getAssetCategorySpecs().catch(() => ({ categories: [], specs: [] })),
       ]);
-      if (loadRequestRef.current !== requestId) return;
+      if (loadRequestRef.current !== requestId || !isAuthSessionCurrent(session)) return;
+      loadedPreviewSession.current = session;
       setCategorySpecs(categorySpecResponse.specs || []);
       applyLotListingState(response);
       setHasChanges(false);
@@ -473,6 +499,154 @@ export default function LotListingPreviewModal({
     }
   };
 
+  const canUploadLotVideos = !uploadPreviewLotImagesOverride && !isAssignedApprovalMode;
+
+  const getVideoReceipt = (response: LotListingVideoMutationResponse, index: number, lotKey: string) => {
+    const receipt = response?.data;
+    const serverLots = receipt?.preview_data?.lots;
+    const savedLot = Array.isArray(serverLots) ? serverLots[index] : undefined;
+    if (typeof response?.message !== "string" || !savedLot ||
+        getVideoLotKey(savedLot, index) !== lotKey || receipt.lotIndex !== index ||
+        !Array.isArray(receipt.added) || !Array.isArray(receipt.videoUrls)) {
+      throw new Error("The video change could not be confirmed. Reopen the preview to check its status.");
+    }
+    return { previewData: receipt.preview_data, added: receipt.added, videoUrls: receipt.videoUrls, duplicatesSkipped: receipt.duplicatesSkipped };
+  };
+
+  const applyVideoReceipt = (
+    response: LotListingVideoMutationResponse,
+    mutation: NonNullable<ReturnType<typeof beginMutation>>
+  ) => {
+    const serverPreview = response.data.preview_data;
+    const changedDuringUpload = hasEditsSince(mutation);
+    const nextPreview = changedDuringUpload
+      ? mergeSubmittedPreviewData(serverPreview, previewDataRef.current)
+      : serverPreview;
+    if (changedDuringUpload) {
+      // Local field edits can still arrive through an in-flight location lookup.
+      // Keep the video list from the server's confirmed media mutation.
+      nextPreview.lots = nextPreview.lots.map((lot: LotListingLot, index: number) => ({
+        ...lot,
+        video_urls: serverPreview.lots[index].video_urls,
+      }));
+      if (Array.isArray(serverPreview.videoUrls)) nextPreview.videoUrls = serverPreview.videoUrls;
+    }
+    setPreviewData(applyDamageAnalysisLotPolicy(nextPreview));
+    if (response.data.preview_files) setPreviewFiles(response.data.preview_files);
+    setFilesGenerating(Boolean(response.data.files_generating));
+    setFilesRegenerating(Boolean(response.data.files_regenerating));
+    if (!changedDuringUpload) setHasChanges(false);
+    toast.success(response.message);
+  };
+
+  const handleUploadLotVideos = async (lot: LotListingLot, index: number, fileList: FileList | null) => {
+    const session = loadedPreviewSession.current;
+    if (!canUploadLotVideos || !session || !isAuthSessionCurrent(session) ||
+        isMutationLocked() || filesGenerating || filesRegenerating) return;
+    const chosen = Array.from(fileList || []);
+    const files = chosen.filter(isPreviewLotVideoFile);
+    if (files.length < chosen.length) {
+      toast.error("Only MP4 or MOV videos can be added to a lot.");
+      return;
+    }
+    if (files.length > PREVIEW_LOT_VIDEO_MAX_FILES) {
+      toast.error(`Choose up to ${PREVIEW_LOT_VIDEO_MAX_FILES} videos per upload.`);
+      return;
+    }
+    const tooLarge = files.find((file) => file.size > PREVIEW_LOT_VIDEO_MAX_BYTES);
+    if (tooLarge) {
+      toast.error(`"${tooLarge.name}" is larger than ${Math.round(PREVIEW_LOT_VIDEO_MAX_BYTES / (1024 * 1024))} MB.`);
+      return;
+    }
+    if (!files.length) return;
+    const mutation = beginMutation("upload");
+    if (!mutation) return;
+    const mutationContext = previewContextRef.current;
+    const request = loadRequestRef.current;
+    const isCurrent = () => previewContextRef.current === mutationContext &&
+      loadRequestRef.current === request && isAuthSessionCurrent(session);
+    const lotKey = getVideoLotKey(lot, index);
+    const upload = new AbortController();
+    videoUpload.current = upload;
+    setUploadingVideoLotKey(lotKey);
+    setVideoUploadProgress(0);
+    try {
+      const previewForRequest = applyDamageAnalysisLotPolicy(previewData);
+      const response = await uploadLotListingPreviewLotVideos(
+        reportId,
+        lotKey,
+        files,
+        previewForRequest,
+        (progress) => {
+          if (isCurrent()) setVideoUploadProgress(progress);
+        },
+        session,
+        upload.signal,
+      );
+      if (!isCurrent()) return;
+      const receipt = getVideoReceipt(response, index, lotKey);
+      const lotUrls = getLotVideoUrls(receipt.previewData.lots[index]);
+      const duplicates = receipt.duplicatesSkipped;
+      if (typeof duplicates !== "number" || !Number.isInteger(duplicates) || duplicates < 0 ||
+          receipt.added.length + duplicates !== files.length ||
+          receipt.added.some((entry) => typeof entry !== "object" || !entry ||
+            !lotUrls.includes(entry.url) || !receipt.videoUrls.includes(entry.url))) {
+        throw new Error("The upload could not be confirmed. Reopen the preview to check its status.");
+      }
+      applyVideoReceipt(response, mutation);
+    } catch (error: any) {
+      if (isCurrent()) {
+        toast.error(
+          error?.response?.status === 413
+            ? error?.response?.data?.message ||
+                "This video is too large to upload. Try a shorter or smaller MP4."
+            : error?.code === "ECONNABORTED" || error?.code === "ETIMEDOUT"
+            ? "The video upload timed out. Reopen the preview to check its status before trying again."
+            : error?.response?.data?.message || error?.message || "Failed to upload videos."
+        );
+      }
+    } finally {
+      videoUpload.current = null;
+      setUploadingVideoLotKey(null);
+      setVideoUploadProgress(null);
+      finishMutation(mutation);
+    }
+  };
+
+  const handleRemoveLotVideo = async (lot: LotListingLot, index: number, url: string, videoNumber: number) => {
+    const session = loadedPreviewSession.current;
+    if (!canUploadLotVideos || !session || !isAuthSessionCurrent(session) ||
+        isMutationLocked() || filesGenerating || filesRegenerating) return;
+    const mutationContext = previewContextRef.current;
+    const request = loadRequestRef.current;
+    const isCurrent = () => previewContextRef.current === mutationContext &&
+      loadRequestRef.current === request && isAuthSessionCurrent(session);
+    const lotLabel = getLotDisplayNumber(lot, index);
+    if (!window.confirm(`Remove Video ${videoNumber} from lot ${lotLabel}?`) || !isCurrent()) return;
+    const mutation = beginMutation("upload");
+    if (!mutation) return;
+    const lotKey = getVideoLotKey(lot, index);
+    setRemovingVideoUrl(url);
+    try {
+      const previewForRequest = applyDamageAnalysisLotPolicy(previewData);
+      const response = await removeLotListingPreviewLotVideo(reportId, lotKey, url, previewForRequest, session);
+      if (!isCurrent()) return;
+      const receipt = getVideoReceipt(response, index, lotKey);
+      if (receipt.added.length !== 1 || receipt.added[0] !== url ||
+          getLotVideoUrls(receipt.previewData.lots[index]).includes(url)) {
+        throw new Error("The removal could not be confirmed. Reopen the preview to check its status.");
+      }
+      applyVideoReceipt(response, mutation);
+    } catch (error: any) {
+      if (isCurrent()) {
+        toast.error(error?.response?.data?.message || error?.message || "Failed to remove the video.");
+      }
+    } finally {
+      setRemovingVideoUrl(null);
+      finishMutation(mutation);
+    }
+  };
+
   const specsByCategory = React.useMemo(
     () =>
       new Map(
@@ -564,7 +738,11 @@ export default function LotListingPreviewModal({
 
   const mutationMessage =
     activeMutation === "upload"
-      ? "Uploading images and updating this preview…"
+      ? uploadingVideoLotKey
+        ? "Uploading videos and updating this preview…"
+        : removingVideoUrl
+          ? "Removing the video and updating this preview…"
+          : "Uploading images and updating this preview…"
       : activeMutation === "submit"
           ? effectiveResubmitMode
             ? "Saving changes and queuing regenerated listing files…"
@@ -807,7 +985,7 @@ export default function LotListingPreviewModal({
             {/* Quick Stats */}
             <div className="bg-[var(--app-panel)] from-purple-50 to-indigo-50 border border-purple-200 rounded-xl p-4">
               <h4 className="text-sm font-bold text-[var(--app-text)] mb-3">📊 Listing Statistics</h4>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div className="text-center">
                   <div className="text-2xl font-bold text-purple-600">{lotsArray.length}</div>
                   <div className="text-xs text-[var(--app-text-muted)]">Total Lots</div>
@@ -819,6 +997,12 @@ export default function LotListingPreviewModal({
                 <div className="text-center">
                   <div className="text-2xl font-bold text-blue-600">{imageUrls.length}</div>
                   <div className="text-xs text-[var(--app-text-muted)]">Images</div>
+                </div>
+                <div className="text-center" data-testid="preview-video-count">
+                  <div className="text-2xl font-bold text-teal-700">
+                    {new Set(lotsArray.flatMap(getLotVideoUrls)).size}
+                  </div>
+                  <div className="text-xs text-[var(--app-text-muted)]">Videos</div>
                 </div>
                 <div className="text-center">
                   <div className="text-2xl font-bold text-[var(--app-warning)]">
@@ -868,6 +1052,8 @@ export default function LotListingPreviewModal({
                   const lotImages = getLotPhotoEntries(lot);
                   const lotUploadKey = getLotUploadKey(lot, idx);
                   const uploadInputId = `lot-listing-preview-upload-${idx}`;
+                  const videoInputId = `lot-listing-preview-video-upload-${idx}`;
+                  const lotVideos = getLotVideoUrls(lot);
                   const openLotGallery = (startIdx: number) => {
                     setGalleryLotImages({
                       entries: lotImages.map((entry) => ({ ...entry, lotIndex: idx })),
@@ -965,6 +1151,80 @@ export default function LotListingPreviewModal({
                           </div>
                         )}
                       </div>
+
+                      {/* Lot Videos (2026-11-27): saved like camera clips, so the
+                          ZIP, YouTube and Auctioneer link treat them the same. */}
+                      {(lotVideos.length > 0 || canUploadLotVideos) && (
+                        <div className="mb-3" data-testid={`lot-videos-${idx}`}>
+                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                            <label className="flex items-center gap-2 text-xs text-[var(--app-text-muted)]">
+                              <Video className="h-3.5 w-3.5" />
+                              Videos ({lotVideos.length})
+                            </label>
+                            {canUploadLotVideos ? (
+                              <>
+                                <input
+                                  id={videoInputId}
+                                  type="file"
+                                  accept={PREVIEW_LOT_VIDEO_ACCEPT}
+                                  multiple
+                                  disabled={activeMutation !== null || filesGenerating || filesRegenerating}
+                                  className="hidden"
+                                  aria-label={`Choose videos for lot ${getLotDisplayNumber(lot, idx)}`}
+                                  onChange={(event) => {
+                                    void handleUploadLotVideos(lot, idx, event.target.files);
+                                    event.currentTarget.value = "";
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={activeMutation !== null || filesGenerating || filesRegenerating}
+                                  onClick={() => document.getElementById(videoInputId)?.click()}
+                                  className="app-button app-button--secondary !min-h-7 !rounded-md !px-2.5 !py-1 !text-[11px]"
+                                >
+                                  <Upload className="h-3 w-3" />
+                                  {uploadingVideoLotKey === getVideoLotKey(lot, idx)
+                                    ? `Uploading${videoUploadProgress !== null ? ` ${videoUploadProgress}%` : ""}`
+                                    : "Upload video"}
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
+                          {lotVideos.length > 0 ? (
+                            <div className="flex gap-2 overflow-x-auto pb-2">
+                              {lotVideos.map((url, videoIdx) => (
+                                <figure key={url} className="relative m-0 w-40 flex-shrink-0">
+                                  <video
+                                    src={url}
+                                    controls
+                                    preload="none"
+                                    className="h-24 w-40 rounded-lg border border-[var(--app-border)] bg-black object-contain"
+                                    aria-label={`Lot ${getLotDisplayNumber(lot, idx)} video ${videoIdx + 1}`}
+                                  />
+                                  {canUploadLotVideos ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleRemoveLotVideo(lot, idx, url, videoIdx + 1)}
+                                      disabled={activeMutation !== null || filesGenerating || filesRegenerating}
+                                      className="absolute right-1 top-1 grid h-6 w-6 place-items-center rounded-full bg-red-600 text-[11px] font-black text-white shadow disabled:opacity-50"
+                                      aria-label={`Remove video ${videoIdx + 1} from lot ${getLotDisplayNumber(lot, idx)}`}
+                                    >
+                                      {removingVideoUrl === url ? "…" : "x"}
+                                    </button>
+                                  ) : null}
+                                  <figcaption className="mt-1 text-[11px] text-[var(--app-text-muted)]">
+                                    Video {videoIdx + 1}
+                                  </figcaption>
+                                </figure>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-[var(--app-text-muted)]">
+                              MP4 or MOV, up to {Math.round(PREVIEW_LOT_VIDEO_MAX_BYTES / (1024 * 1024))} MB each.
+                            </p>
+                          )}
+                        </div>
+                      )}
 
                       {/* Lot Fields */}
                       <div className="grid grid-cols-1 gap-3 p-4 sm:grid-cols-2">

@@ -9,7 +9,8 @@ vi.mock("@/services/assets", () => ({
   getSubmittedPreviewData: vi.fn(), resubmitReport: vi.fn(), refreshAssetSpecPdf: vi.fn(),
   uploadPreviewLotImages: vi.fn(),
 }));
-vi.mock("@/services/lotListing", () => ({
+vi.mock("@/services/lotListing", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/services/lotListing")>(),
   getLotListingPreview: vi.fn(), getLotListingSubmittedPreview: vi.fn(),
   updateLotListingPreview: vi.fn(), uploadLotListingPreviewLotImages: vi.fn(),
   refreshLotListingSpecPdf: vi.fn(), submitLotListingForApproval: vi.fn(), resubmitLotListing: vi.fn(),
