@@ -1,4 +1,5 @@
-import API from "@/lib/api";
+import API, { type RetriableAxiosConfig } from "@/lib/api";
+import type { AuthSessionSnapshot } from "@/lib/auth-storage";
 import type { AxiosProgressEvent } from "axios";
 import type { SalvageAssessmentInputs, SalvageAssessmentV2 } from "@/lib/salvageAssessment";
 import { editableSalvageReportContext, type SalvageReportContext, type SalvageReportEnrichment } from "@/lib/salvageReportEnrichment";
@@ -72,6 +73,22 @@ export type SalvageDetails = SalvageUnitFields & {
   // Background progress id (optional, server will use it if provided)
   progress_id?: string;
   client_submission_id?: string;
+  /*
+     Unit 1's identity. The server already takes these at create (its editable
+     fields); the form sets them only when it is opened from an Auctioneer 2.0
+     Salvage Appraisal (owner 2026-12-03), whose Schedule A items name them.
+  */
+  item_type?: string;
+  year?: string;
+  make?: string;
+  item_model?: string;
+  vin?: string;
+  /**
+   * The Incoming work item this report is made for: a Salvage Appraisal pushed
+   * from Auctioneer 2.0 (owner 2026-12-03). The server checks it is this user's
+   * and returns the approved PDF to that contract. Not stored in the report.
+   */
+  auctioneer_work_item_id?: string;
   /**
    * Damage the appraiser looped on photos (owner, 2026-11-01): per photo, by its
    * position in the uploaded list, each loop's points as fractions of the photo.
@@ -96,6 +113,7 @@ export type SalvageCreateResponse = {
 
 export type CreateOptions = {
   onUploadProgress?: (fraction: number) => void;
+  authSession?: AuthSessionSnapshot;
 };
 
 export type SalvagePreviewData = Record<string, unknown> & {
@@ -240,6 +258,7 @@ export const SalvageService = {
     units.forEach((_unit, index) => (unitImages[index] || []).forEach((file) => fd.append("unit_images", file)));
 
     const { data } = await API.post<SalvageCreateResponse>("/salvage", fd, {
+      ...(options?.authSession ? { _authSession: options.authSession, _retry: true } : {}),
       onUploadProgress: (e: AxiosProgressEvent) => {
         if (!options?.onUploadProgress) return;
         let fraction = typeof e.progress === "number" ? e.progress : 0;
@@ -248,7 +267,7 @@ export const SalvageService = {
         }
         options.onUploadProgress(Number.isFinite(fraction) ? Math.max(0, Math.min(1, fraction)) : 0);
       },
-    });
+    } as RetriableAxiosConfig);
     return data;
   },
   /** Attach a PDF or photo as the next appendix. */

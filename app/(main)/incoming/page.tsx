@@ -18,7 +18,7 @@ import {
   UserRound,
   X,
 } from "lucide-react";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import Loading from "@/components/common/Loading";
 import { useAuthContext } from "@/context/AuthContext";
@@ -26,11 +26,19 @@ import AuctioneerService, {
   type AuctioneerContractReopen,
   type AuctioneerIncomingItem,
   type AuctioneerReportType,
+  type AuctioneerWorkItemSetup,
 } from "@/services/auctioneer";
-import { navigateToReportForm } from "@/services/reportFormNavigation";
+import { navigateToReportForm, type ReportFormHandoffKind } from "@/services/reportFormNavigation";
+import {
+  defaultIncomingReportType,
+  incomingReportTypeOptions,
+  isSalvageAppraisal,
+  salvageAppraisalScope,
+} from "@/services/auctioneerReportTypeOptions";
+import { salvageStatusPath } from "@/services/salvage";
 import AuctioneerReopenAction from "@/components/reports/AuctioneerReopenAction";
 import ArrivalPhotoRequests, { CompletedArrivalPhotos } from "./ArrivalPhotoRequests";
-import { assertAuthSessionCurrent, captureAuthSession } from "@/lib/auth-storage";
+import { assertAuthSessionCurrent, captureAuthSession, isAuthSessionCurrent } from "@/lib/auth-storage";
 import { arrivalPhotoListKey } from "@/services/arrivalPhotoCache";
 import { formatCalendarDate } from "@/lib/calendarDate";
 import styles from "./Incoming.module.css";
@@ -87,6 +95,29 @@ function ownerLabel(item: AuctioneerIncomingItem) {
     item.claimedBy.email ||
     "another user"
   );
+}
+
+/** The form a claimed work item opens: Salvage for a Salvage Appraisal (owner 2026-12-03). */
+function formKindFor(reportType: AuctioneerReportType): ReportFormHandoffKind {
+  if (reportType === "salvage") return "salvage";
+  return reportType === "lotListing" ? "lot-listing" : "asset";
+}
+
+/** A Salvage Appraisal's report on its way back to Auctioneer, in words. */
+function salvageReturnText(item: AuctioneerIncomingItem): string | null {
+  switch (item.salvageReturn?.state) {
+    case "awaiting_approval":
+      return "The Salvage report goes back to Auctioneer 2.0 once an admin approves it.";
+    case "pending":
+    case "sending":
+      return "Sending the approved Salvage report to Auctioneer 2.0…";
+    case "sent":
+      return "The approved Salvage report is filed on the contract in Auctioneer 2.0.";
+    case "failed":
+      return item.salvageReturn.error || "The approved Salvage report could not be sent to Auctioneer 2.0.";
+    default:
+      return null;
+  }
 }
 
 function statusLabel(item: AuctioneerIncomingItem, mine: boolean) {
@@ -152,7 +183,33 @@ function IncomingContent() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const reopenBusy = useRef<symbol | null>(null);
+  const selectedAction = useRef<symbol | null>(null);
+  const actionScope = useRef<{ userId: string; selectedKey: string | null; sessionRevision: number } | null>(null);
   const sessionRevision = captureAuthSession().revision;
+
+  useLayoutEffect(() => {
+    actionScope.current = userId ? { userId, selectedKey, sessionRevision } : null;
+    return () => { actionScope.current = null; };
+  }, [userId, selectedKey, sessionRevision]);
+
+  const beginSelectedAction = useCallback((item: AuctioneerIncomingItem, label: string) => {
+    const scope = actionScope.current;
+    if (!scope || scope.selectedKey !== item.cycleKey || selectedAction.current || reopenBusy.current) return null;
+    const operation = Symbol(label);
+    selectedAction.current = operation;
+    setBusyAction(label);
+    setActionError(null);
+    const session = { revision: scope.sessionRevision };
+    return {
+      scope,
+      isCurrent: () => actionScope.current === scope && isAuthSessionCurrent(session),
+      finish: () => {
+        if (selectedAction.current !== operation) return;
+        selectedAction.current = null;
+        if (actionScope.current && !reopenBusy.current) setBusyAction(null);
+      },
+    };
+  }, []);
   const onReopenBusyChange = useCallback((busy: boolean, operation: symbol) => {
     if (busy) {
       reopenBusy.current = operation;
@@ -170,7 +227,7 @@ function IncomingContent() {
     isValidating,
     mutate,
   } = useSWR<IncomingData>(
-    requestOwner ? ["auctioneer/incoming", requestOwner] : null,
+    requestOwner ? ["auctioneer/incoming", requestOwner, sessionRevision] : null,
     incomingFetcher,
     {
       keepPreviousData: false,
@@ -310,13 +367,11 @@ function IncomingContent() {
   }, [selected, selectedKey]);
 
   useEffect(() => {
-    if (selected?.selectedReportType) {
-      setReportType(selected.selectedReportType);
-    } else {
-      setReportType("asset");
-    }
+    // A Salvage Appraisal always opens on Salvage (owner 2026-12-03); every
+    // other item on its locked type, else Asset report, as before.
+    setReportType(selected ? defaultIncomingReportType(selected) : "asset");
     setActionError(null);
-  }, [selected?.cycleKey, selected?.selectedReportType]);
+  }, [selected?.cycleKey, selected?.selectedReportType, selected?.kind]);
 
   const refresh = useCallback(
     async (force = false) => {
@@ -371,80 +426,133 @@ function IncomingContent() {
     return true;
   }, [mutate, mutateGlobal, userId]);
 
+  const openReportForm = useCallback((item: AuctioneerIncomingItem, setup: AuctioneerWorkItemSetup, scope: { userId: string; sessionRevision: number }) => {
+    const salvage = isSalvageAppraisal(item);
+    if (salvage && (setup.kind !== "salvageAppraisal" || setup.reportType !== "salvage" ||
+        setup.cycleKey !== item.cycleKey || setup.contract.id !== item.contractId ||
+        !setup.workItemId || (item.workItemId && setup.workItemId !== item.workItemId) ||
+        !setup.clientSubmissionId || !setup.salvageAppraisal)) {
+      throw new Error("This Salvage Appraisal could not be confirmed. Refresh Incoming to try again.");
+    }
+    if (!salvage && setup.reportType === "salvage") {
+      throw new Error("This contract could not be confirmed. Refresh Incoming to try again.");
+    }
+    navigateToReportForm(router, {
+      kind: formKindFor(setup.reportType),
+      auctioneer: setup,
+      returnTo: "/incoming",
+      ...(salvage ? { ownerId: scope.userId, sessionRevision: scope.sessionRevision } : {}),
+    });
+  }, [router]);
+
   const openSetup = useCallback(
     async (item: AuctioneerIncomingItem) => {
-      if (!item.workItemId || reopenBusy.current) return;
-      setBusyAction(`open:${item.workItemId}`);
-      setActionError(null);
+      if (!item.workItemId) return;
+      const action = beginSelectedAction(item, `open:${item.workItemId}`);
+      if (!action) return;
       try {
         const nextSetup = await AuctioneerService.getSetup(item.workItemId);
-        navigateToReportForm(router, {
-          kind:
-            nextSetup.reportType === "lotListing" ? "lot-listing" : "asset",
-          auctioneer: nextSetup,
-          returnTo: "/incoming",
-        });
+        if (action.isCurrent()) openReportForm(item, nextSetup, action.scope);
       } catch (error) {
-        setActionError(messageFor(error, "Unable to resume this contract."));
+        if (action.isCurrent()) setActionError(messageFor(error, "Unable to resume this contract."));
       } finally {
-        setBusyAction(null);
+        action.finish();
       }
     },
-    [router]
+    [beginSelectedAction, openReportForm]
   );
 
   const claim = useCallback(async () => {
-    if (!selected || selected.status !== "available" || busyAction || reopenBusy.current) return;
-    setBusyAction(`claim:${selected.cycleKey}`);
-    setActionError(null);
+    if (!selected || selected.status !== "available") return;
+    const action = beginSelectedAction(selected, `claim:${selected.cycleKey}`);
+    if (!action) return;
     try {
+      // A Salvage Appraisal is only ever claimed as Salvage, whatever is selected.
       const nextSetup = await AuctioneerService.claim(
         selected.cycleKey,
-        reportType
+        isSalvageAppraisal(selected) ? "salvage" : reportType
       );
+      if (!action.isCurrent()) return;
+      openReportForm(selected, nextSetup, action.scope);
       setSelectedKey(null);
-      await refresh();
-      navigateToReportForm(router, {
-        kind:
-          nextSetup.reportType === "lotListing" ? "lot-listing" : "asset",
-        auctioneer: nextSetup,
-        returnTo: "/incoming",
-      });
+      void refresh().catch(() => undefined);
     } catch (error) {
       const claimError = messageFor(
         error,
         "This contract could not be claimed. Try again."
       );
-      await refresh();
-      setActionError(claimError);
+      if (!action.isCurrent()) return;
+      await refresh().catch(() => undefined);
+      if (action.isCurrent()) setActionError(claimError);
     } finally {
-      setBusyAction(null);
+      action.finish();
     }
-  }, [busyAction, refresh, reportType, router, selected]);
+  }, [beginSelectedAction, openReportForm, refresh, reportType, selected]);
 
   const release = useCallback(async () => {
-    if (!selected?.workItemId || busyAction || reopenBusy.current) return;
-    setBusyAction(`release:${selected.workItemId}`);
-    setActionError(null);
+    if (!selected?.workItemId) return;
+    const action = beginSelectedAction(selected, `release:${selected.workItemId}`);
+    if (!action) return;
     try {
       await AuctioneerService.releaseClaim(selected.workItemId);
+      if (!action.isCurrent()) return;
       setSelectedKey(null);
       await refresh();
     } catch (error) {
-      setActionError(
+      if (action.isCurrent()) setActionError(
         messageFor(
           error,
           "The claim could not be released. It may already have a report."
         )
       );
     } finally {
-      setBusyAction(null);
+      action.finish();
     }
-  }, [busyAction, refresh, selected]);
+  }, [beginSelectedAction, refresh, selected]);
+
+  /*
+     Owner 2026-12-03: the approved Salvage report "comes back to the contract
+     as others". A send that failed is kept and shown with Retry; Auctioneer
+     files the same PDF once, so retrying is always safe.
+  */
+  const retrySalvageReturn = useCallback(async () => {
+    if (!selected?.workItemId || !isSalvageAppraisal(selected) || selected.salvageReturn?.state !== "failed" || !isMine(selected)) return;
+    const action = beginSelectedAction(selected, `salvage-retry:${selected.workItemId}`);
+    if (!action) return;
+    try {
+      const result = await AuctioneerService.retrySalvageReturn(selected.workItemId);
+      if (!action.isCurrent()) return;
+      await mutate((previous) => previous ? {
+        ...previous,
+        items: previous.items.map((item) => item.workItemId === result.workItemId && item.cycleKey === selected.cycleKey
+          ? { ...item, status: result.status, salvageReturn: result.salvageReturn }
+          : item),
+      } : previous, { revalidate: false });
+      if (!action.isCurrent()) return;
+      if (result.salvageReturn?.state === "failed") {
+        setActionError(result.salvageReturn.error || "The Salvage report could not be sent to Auctioneer 2.0. Try again.");
+      }
+    } catch (error) {
+      const candidate = error as { response?: { data?: { message?: string } }; message?: string };
+      if (action.isCurrent()) setActionError(candidate.response?.data?.message || candidate.message || "The Salvage report could not be sent to Auctioneer 2.0. Try again.");
+    } finally {
+      action.finish();
+    }
+  }, [beginSelectedAction, isMine, mutate, selected]);
 
   const primaryAction = useCallback(() => {
     if (!selected || reopenBusy.current) return;
     const mine = isMine(selected);
+    // A Salvage Appraisal's report opens on its own status page.
+    if (
+      mine &&
+      isSalvageAppraisal(selected) &&
+      selected.reportId &&
+      (selected.status === "report_created" || selected.status === "sent")
+    ) {
+      router.push(salvageStatusPath(selected.reportId));
+      return;
+    }
     if (
       mine &&
       (selected.status === "report_created" || selected.status === "sent")
@@ -775,7 +883,11 @@ function IncomingContent() {
                         <td className={styles.lotsCell} data-label="Assigned lots">
                           {item.lotCount}{" "}
                           <span className={styles.contractMeta}>
-                            {item.proposalList ? "Proposal list" : item.kind === "scheduleA" ? "Schedule A" : "Unknown"}
+                            {item.proposalList
+                              ? "Proposal list"
+                              : isSalvageAppraisal(item)
+                                ? "Salvage Appraisal"
+                                : item.kind === "scheduleA" ? "Schedule A" : "Unknown"}
                           </span>
                         </td>
                         <td className={styles.statusCell} data-label="Status">
@@ -905,7 +1017,9 @@ function IncomingContent() {
                       {/* Owner 2026-10-28: a Proposal list counts the user's own items still to capture. */}
                       {selected.proposalList
                         ? `${selected.lotCount} listed item${selected.lotCount === 1 ? "" : "s"} to capture · Proposal list`
-                        : <>
+                        : isSalvageAppraisal(selected)
+                          ? salvageAppraisalScope(selected.lotCount)
+                          : <>
                             {selected.lotCount} assigned lots ·{" "}
                             {selected.kind === "scheduleA"
                               ? "Schedule A"
@@ -920,37 +1034,31 @@ function IncomingContent() {
                     <legend className={styles.detailLabel} style={{ marginBottom: 8 }}>
                       Report type
                     </legend>
+                    {/*
+                      Owner 2026-12-03: a Salvage Appraisal adds a third option,
+                      Salvage, chosen for it; the other two stay visible but
+                      cannot be chosen. Every other contract shows the same two
+                      options as before (services/auctioneerReportTypeOptions.ts).
+                    */}
                     <div className={styles.reportTypes}>
-                      <button
-                        className={styles.reportType}
-                        data-selected={reportType === "asset"}
-                        onClick={() => setReportType("asset")}
-                        role="radio"
-                        aria-checked={reportType === "asset"}
-                      >
-                        <span className={styles.radio} aria-hidden />
-                        <span>
-                          <span className={styles.reportTypeTitle}>Asset report</span>
-                          <span className={styles.reportTypeHint}>
-                            Structured valuation report and media.
+                      {incomingReportTypeOptions(selected).map((option) => (
+                        <button
+                          key={option.value}
+                          className={styles.reportType}
+                          data-selected={reportType === option.value}
+                          onClick={() => setReportType(option.value)}
+                          role="radio"
+                          aria-checked={reportType === option.value}
+                          disabled={option.disabled}
+                          aria-disabled={option.disabled || undefined}
+                        >
+                          <span className={styles.radio} aria-hidden />
+                          <span>
+                            <span className={styles.reportTypeTitle}>{option.title}</span>
+                            <span className={styles.reportTypeHint}>{option.hint}</span>
                           </span>
-                        </span>
-                      </button>
-                      <button
-                        className={styles.reportType}
-                        data-selected={reportType === "lotListing"}
-                        onClick={() => setReportType("lotListing")}
-                        role="radio"
-                        aria-checked={reportType === "lotListing"}
-                      >
-                        <span className={styles.radio} aria-hidden />
-                        <span>
-                          <span className={styles.reportTypeTitle}>Lot listing</span>
-                          <span className={styles.reportTypeHint}>
-                            Auction-ready lots and descriptions.
-                          </span>
-                        </span>
-                      </button>
+                        </button>
+                      ))}
                     </div>
                   </fieldset>
                 ) : selectedBlocked ? (
@@ -961,8 +1069,29 @@ function IncomingContent() {
                   </div>
                 ) : null}
 
+                {selectedMine && isSalvageAppraisal(selected) && salvageReturnText(selected) ? (
+                  <div
+                    className={styles.salvageReturn}
+                    data-state={selected.salvageReturn?.state}
+                    role={selected.salvageReturn?.state === "failed" ? "alert" : "status"}
+                  >
+                    <span>{salvageReturnText(selected)}</span>
+                    {selected.salvageReturn?.state === "failed" ? (
+                      <button
+                        className="app-button app-button--secondary"
+                        disabled={Boolean(busyAction)}
+                        onClick={() => void retrySalvageReturn()}
+                      >
+                        <RefreshCw size={15} aria-hidden />
+                        Retry sending to Auctioneer
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 <div className={styles.detailActions}>
-                  {selected.contractId ? (
+                  {/* Re-Open is for lot capture; a Salvage Appraisal has no lots. */}
+                  {selected.contractId && !isSalvageAppraisal(selected) ? (
                     <AuctioneerReopenAction
                       key={`${userId}:${sessionRevision}:${selected.cycleKey}`}
                       item={selected}

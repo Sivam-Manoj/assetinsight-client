@@ -4,14 +4,24 @@ import type { SavedInput } from "@/services/savedInputs";
 
 export type ReportFormKind = "asset" | "lot-listing";
 
+/*
+   The forms a handoff can open. A Salvage Appraisal pushed from Auctioneer 2.0
+   (owner 2026-12-03) is worked on the Salvage form, so Incoming hands its work
+   item to /create/salvage. It is kept apart from ReportFormKind because the
+   asset/lot workspace (ReportFormPage) never renders the Salvage form.
+*/
+export type ReportFormHandoffKind = ReportFormKind | "salvage";
+
 export type ReportFormHandoff = {
   version: 1;
-  kind: ReportFormKind;
+  kind: ReportFormHandoffKind;
   returnTo?: string;
   savedInput?: SavedInput;
   resumeDraft?: ReportDraftRecord;
   resumeLocalDraftScopeId?: string;
   auctioneer?: AuctioneerWorkItemSetup;
+  ownerId?: string;
+  sessionRevision?: number;
 };
 
 type RouterLike = {
@@ -20,7 +30,8 @@ type RouterLike = {
 
 const HANDOFF_KEY = "cv:report-form-handoff:v1";
 
-export function getReportFormPath(kind: ReportFormKind) {
+export function getReportFormPath(kind: ReportFormHandoffKind) {
+  if (kind === "salvage") return "/create/salvage";
   return kind === "asset" ? "/create/asset" : "/create/lot-listing";
 }
 
@@ -38,7 +49,7 @@ export function navigateToReportForm(
 }
 
 export function consumeReportFormHandoff(
-  kind: ReportFormKind
+  kind: ReportFormHandoffKind
 ): ReportFormHandoff | null {
   try {
     const serialized = window.sessionStorage.getItem(HANDOFF_KEY);
