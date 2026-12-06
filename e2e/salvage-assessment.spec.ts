@@ -11,7 +11,7 @@ function initialAssessment(): SalvageAssessmentV2 {
     year: 2018, make: "Ford", model: "F-150", trim: "XLT", powertrain: null, vin: null,
     odometer: 120000, odometerUnit: "km", province: "ON", market: "Toronto", effectiveDate: "2026-09-08", lossType: "Collision",
     condition: "Front collision damage", damageDescription: "Bumper and front panel damaged", documentedBrand: null, brandProvince: null, brandEvidenceRef: null,
-    currency: "CAD", repairItems: [], labourItems: [], charges: [], sellerCosts: { fees: null, transport: null, storage: null, disposal: null },
+    currency: "CAD", repairItems: [], labourItems: [], labourRate: null, charges: [], sellerCosts: { fees: null, transport: null, storage: null, disposal: null },
     suppliedComparables: [], suppliedReferences: [], overrides: { preLoss: null, asIs: null },
   };
   const conclusion = { amount: null, low: null, high: null, currency: "CAD" as const, priceBasis: null, status: "insufficient_evidence" as const, comparableIds: [], method: "Insufficient supported comparables", referenceIds: [] };
@@ -86,7 +86,8 @@ for (const theme of ["light", "dark"] as const) {
     await page.goto("/salvage/preview/enterprise-1");
     await expect(page).toHaveURL(/\/salvage\/preview\/enterprise-1$/);
     await expect(page).toHaveTitle(/Asset Insight/i);
-    await expect(page.getByRole("heading", { name: "Salvage report preview", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /^Salvage report preview/ })).toBeVisible();
+    await page.getByRole("tab", { name: "Research", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Saved Canadian assessment" })).toBeVisible();
     await expect(page.getByLabel("Fair market value", { exact: true })).toHaveCount(0);
     await expect(page.getByTestId("saved-as-is-value")).toHaveText("Unavailable");
