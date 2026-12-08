@@ -28,13 +28,17 @@ import {
   getDraftFileMetadata,
 } from "@/services/savedInputs";
 import {
+  DraftMediaMissingError,
   ReportDraftService,
   createReportDraftClientId,
   getDuplicateLotWarning,
   getReportDraftDeviceId,
+  type MissingDraftMedia,
+  type MissingDraftMediaPlan,
   type ReportDraftRecord,
   type ReportDraftSaveProgress,
 } from "@/services/reportDrafts";
+import MissingDraftMediaPanel, { leftOutPhotosMessage } from "./MissingDraftMediaPanel";
 import { useAuthContext } from "@/context/AuthContext";
 import {
   FRESH_HIGH_ACCURACY_POSITION_OPTIONS,
@@ -491,6 +495,18 @@ const AssetForm = forwardRef<AssetFormHandle, Props>(function AssetForm(
   const [draftGuidance, setDraftGuidance] = useState<{
     tone: "warning" | "error";
     message: string;
+    title?: string;
+  } | null>(null);
+  // A saved draft whose photos partly never reached storage (contract 94726).
+  const [missingDraftMedia, setMissingDraftMedia] = useState<{
+    error: DraftMediaMissingError;
+    matched: Map<string, File>;
+  } | null>(null);
+  const missingMediaPlanRef = useRef<{
+    draftId: string;
+    revision: number;
+    plan: MissingDraftMediaPlan;
+    leftOut: MissingDraftMedia[];
   } | null>(null);
   const [draftSaveProgress, setDraftSaveProgress] =
     useState<ReportDraftSaveProgress | null>(null);
@@ -1283,7 +1299,10 @@ const AssetForm = forwardRef<AssetFormHandle, Props>(function AssetForm(
     const restoredLots: MixedLot[] =
       record.storageMode === "smart_upload"
         ? []
-        : await ReportDraftService.restoreLots<MixedLot>(record, { signal });
+        : await ReportDraftService.restoreLots<MixedLot>(record, {
+            signal,
+            missingMedia: missingMediaPlanRef.current?.draftId === record._id ? missingMediaPlanRef.current.plan : undefined,
+          });
     signal.throwIfAborted();
     setMixedLots(withCurrentSeveralLots(restoredLots, auctioneer));
     jobIdRef.current = record.clientDraftId;
@@ -1307,18 +1326,28 @@ const AssetForm = forwardRef<AssetFormHandle, Props>(function AssetForm(
       setRestoredAccountKey(null);
       setRestoringAccountDraft(Boolean(userId));
       setDraftGuidance(null);
+      setMissingDraftMedia(null);
       lastFingerprintRef.current = null;
       if (!userId) return () => controller.abort();
       void (async () => {
         if (resumeDraft.user !== userId) throw new Error("Return to Drafts and open a draft belonging to the signed-in account.");
         const record = restoreAttempt ? await ReportDraftService.get(resumeDraft._id, controller.signal) : resumeDraft;
+        if (missingMediaPlanRef.current?.revision !== record.revision) missingMediaPlanRef.current = null;
         await restoreAccountDraft(record, controller.signal);
         controller.signal.throwIfAborted();
+        const leftOut = missingMediaPlanRef.current?.draftId === record._id ? missingMediaPlanRef.current.leftOut : [];
+        missingMediaPlanRef.current = null;
         setRestoredAccountKey(accountRestoreKey);
         setDraftHydrated(true);
+        if (leftOut.length) setDraftGuidance({ tone: "warning", title: "Opened without some photos", message: leftOutPhotosMessage(leftOut) });
         toast.info("Your asset draft was restored.");
       })().catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        if (error instanceof DraftMediaMissingError) {
+          setMissingDraftMedia({ error, matched: new Map() });
+          publishDraftStatus("error", "Draft photos missing");
+          return;
+        }
         setDraftGuidance({ tone: "error", message: `${safeReportOperationError(error, "The draft could not be loaded. Check your connection and account access.")} Your saved draft is unchanged. Retry loading before editing or submitting.` });
         publishDraftStatus("error", "Draft restore failed");
       }).finally(() => {
@@ -2553,10 +2582,31 @@ const AssetForm = forwardRef<AssetFormHandle, Props>(function AssetForm(
             return { formData: snapshot.formData, lots: snapshot.lots, contractNo: snapshot.formData.contractNo || "" };
           }} onBusyChange={(busy) => { activeFormOperationRef.current = busy ? "draft-save" : null; setSeparateDraftSaving(busy); }} /> : null}
 
+          {missingDraftMedia && resumeDraft ? (
+            <MissingDraftMediaPanel
+              missing={missingDraftMedia.error.missing}
+              total={missingDraftMedia.error.total}
+              matched={missingDraftMedia.matched}
+              onMatchedChange={(matched) => setMissingDraftMedia((current) => current && { ...current, matched })}
+              onOpen={() => {
+                const { error: missingError, matched } = missingDraftMedia;
+                const leftOut = missingError.missing.filter((item) => !matched.has(item.clientFileId));
+                missingMediaPlanRef.current = {
+                  draftId: resumeDraft._id,
+                  revision: missingError.revision,
+                  plan: { replacements: matched, leaveOut: new Set(leftOut.map((item) => item.clientFileId)), restored: missingError.restored },
+                  leftOut,
+                };
+                setMissingDraftMedia(null);
+                setRestoreAttempt((value) => value + 1);
+              }}
+            />
+          ) : null}
+
           {draftGuidance ? (
             <FormAlert
               tone={draftGuidance.tone}
-              title={draftGuidance.tone === "error" ? "Draft needs attention" : "Draft saved with limitations"}
+              title={draftGuidance.title ?? (draftGuidance.tone === "error" ? "Draft needs attention" : "Draft saved with limitations")}
               onDismiss={restoreBlocked ? undefined : () => setDraftGuidance(null)}
             >
               {draftGuidance.message}
@@ -2565,7 +2615,7 @@ const AssetForm = forwardRef<AssetFormHandle, Props>(function AssetForm(
               ) : null}
             </FormAlert>
           ) : null}
-          {restoreBlocked && !draftGuidance ? <FormAlert tone="info" title="Loading saved draft">{userId ? "Restoring saved fields and original media. Editing and submission will be available when all files are restored." : "Waiting for your account before loading saved media."}</FormAlert> : null}
+          {restoreBlocked && !draftGuidance && !missingDraftMedia ? <FormAlert tone="info" title="Loading saved draft">{userId ? "Restoring saved fields and original media. Editing and submission will be available when all files are restored." : "Waiting for your account before loading saved media."}</FormAlert> : null}
 
           {draftSaveProgress ? (
             <DraftSaveProgressPanel progress={draftSaveProgress} />

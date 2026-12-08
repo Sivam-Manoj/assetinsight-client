@@ -51,13 +51,17 @@ import { describeOrderedFiles, orderedSubmissionFiles } from "@/services/uploadJ
 import { captureAuthSession, assertAuthSessionCurrent, isAuthSessionCurrent } from "@/lib/auth-storage";
 import { isUploadReviewScope, type UploadReviewIdentity } from "@/services/uploadReviewNavigation";
 import {
+  DraftMediaMissingError,
   ReportDraftService,
   createReportDraftClientId,
   getDuplicateLotWarning,
   getReportDraftDeviceId,
+  type MissingDraftMedia,
+  type MissingDraftMediaPlan,
   type ReportDraftRecord,
   type ReportDraftSaveProgress,
 } from "@/services/reportDrafts";
+import MissingDraftMediaPanel, { leftOutPhotosMessage } from "./MissingDraftMediaPanel";
 import ActiveReportConflictDialog from "./ActiveReportConflictDialog";
 import DuplicateDraftDialog from "./DuplicateDraftDialog";
 import { saveManualDraftOnly } from "./manualDraftSave";
@@ -508,6 +512,17 @@ export default function LotListingForm({
   const [hasDraft, setHasDraft] = useState(false);
   const [showDraftBanner, setShowDraftBanner] = useState(false);
   const [draftIssue, setDraftIssue] = useState<DraftIssue | null>(null);
+  // A saved draft whose photos partly never reached storage (contract 94726).
+  const [missingDraftMedia, setMissingDraftMedia] = useState<{
+    error: DraftMediaMissingError;
+    matched: Map<string, File>;
+  } | null>(null);
+  const missingMediaPlanRef = useRef<{
+    draftId: string;
+    revision: number;
+    plan: MissingDraftMediaPlan;
+    leftOut: MissingDraftMedia[];
+  } | null>(null);
   const [draftSaveProgress, setDraftSaveProgress] =
     useState<ReportDraftSaveProgress | null>(null);
   const [draftSaveActive, setDraftSaveActive] = useState(false);
@@ -1240,6 +1255,7 @@ export default function LotListingForm({
     setRestoringDraft(true);
     setRestoredAccountKey(null);
     setDraftIssue(null);
+    setMissingDraftMedia(null);
     setRestoreProgress({ completed: 0, total: resumeDraft.media?.length || 0 });
     if (resumeDraft.user !== userId) {
       setMixedLots([]);
@@ -1296,6 +1312,7 @@ export default function LotListingForm({
       if (record.user !== userId || record.type !== "lotListing" || record._id !== resumeDraft._id || record.clientDraftId !== resumeDraft.clientDraftId) {
         throw new Error("Return to Drafts and open a draft belonging to the signed-in account.");
       }
+      if (missingMediaPlanRef.current?.revision !== record.revision) missingMediaPlanRef.current = null;
       if (record !== resumeDraft) applyMetadata(record);
       savedServerDraftRef.current = record;
       if (record.storageMode === "smart_upload") {
@@ -1306,17 +1323,27 @@ export default function LotListingForm({
           onProgress: (progress) => {
             if (!controller.signal.aborted) setRestoreProgress(progress);
           },
+          missingMedia: missingMediaPlanRef.current?.draftId === record._id ? missingMediaPlanRef.current.plan : undefined,
         });
         if (controller.signal.aborted) return;
         setMixedLots(withCurrentSeveralLots(lots, auctioneer));
       }
       if (controller.signal.aborted) return;
+      const leftOut = missingMediaPlanRef.current?.draftId === record._id ? missingMediaPlanRef.current.leftOut : [];
+      missingMediaPlanRef.current = null;
       setRestoredAccountKey(accountRestoreKey);
+      if (leftOut.length) setDraftIssue({ tone: "warning", title: "Opened without some photos", message: leftOutPhotosMessage(leftOut) });
       reportDraftStatus("saved", "Draft and photos restored");
       toast.success("Draft restored");
     })()
       .catch((restoreError) => {
         if (controller.signal.aborted) return;
+        if (restoreError instanceof DraftMediaMissingError) {
+          missingMediaPlanRef.current = null;
+          setMissingDraftMedia({ error: restoreError, matched: new Map() });
+          reportDraftStatus("error", "Draft photos missing");
+          return;
+        }
         const message =
           safeReportOperationError(restoreError, "The saved draft could not be restored. Check your connection and account access.");
         setDraftIssue({ tone: "error", title: "Draft restore failed", message: `${message} Your saved draft is unchanged. Retry loading before editing or submitting.` });
@@ -2329,6 +2356,27 @@ export default function LotListingForm({
             </FormAlert>
           ) : null}
 
+          {missingDraftMedia && resumeDraft ? (
+            <MissingDraftMediaPanel
+              missing={missingDraftMedia.error.missing}
+              total={missingDraftMedia.error.total}
+              matched={missingDraftMedia.matched}
+              onMatchedChange={(matched) => setMissingDraftMedia((current) => current && { ...current, matched })}
+              onOpen={() => {
+                const { error: missingError, matched } = missingDraftMedia;
+                const leftOut = missingError.missing.filter((item) => !matched.has(item.clientFileId));
+                missingMediaPlanRef.current = {
+                  draftId: resumeDraft._id,
+                  revision: missingError.revision,
+                  plan: { replacements: matched, leaveOut: new Set(leftOut.map((item) => item.clientFileId)), restored: missingError.restored },
+                  leftOut,
+                };
+                setMissingDraftMedia(null);
+                setRestoreAttempt((value) => value + 1);
+              }}
+            />
+          ) : null}
+
           {draftIssue ? (
             <FormAlert
               tone={draftIssue.tone}
@@ -2344,7 +2392,7 @@ export default function LotListingForm({
             </FormAlert>
           ) : null}
 
-          {accountRestoreBlocked && !draftIssue ? (
+          {accountRestoreBlocked && !draftIssue && !missingDraftMedia ? (
             <FormAlert tone="info" title="Loading your saved draft">
               <p role="status">{userId ? `${resumeDraft?.lots.length || 0} saved lots · ${restoreProgress.completed} of ${restoreProgress.total} media files loaded` : "Waiting for your account…"}</p>
               <p>Saved details appear below. Photos download in their saved order; large drafts can take several minutes. Editing, saving and submitting stay disabled until loading finishes. Your saved draft is unchanged.</p>
