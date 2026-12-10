@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import API from "@/lib/api";
-import { AuctioneerService, auctioneerReopenErrorMessage } from "./auctioneer";
+import { AuctioneerService, arrivalPhotoSendErrorMessage, auctioneerReopenErrorMessage } from "./auctioneer";
 
 vi.mock("@/lib/api", () => ({
   default: {
@@ -769,5 +769,69 @@ describe("AuctioneerService send waiting to try again", () => {
     expect(garbled.retryAt).toBeUndefined();
     expect(plain.retryAt).toBeUndefined();
     expect(plain.retryReason).toBeUndefined();
+  });
+});
+
+describe("Change report type", () => {
+  beforeEach(() => {
+    vi.mocked(API.post).mockReset();
+  });
+
+  it("asks the server to change the job's report and answers with the new report", async () => {
+    vi.mocked(API.post).mockResolvedValueOnce({ data: { success: true, data: {
+      workItemId: "work-1", reportType: "lotListing", reportId: "listing-new", previousReportType: "asset",
+      previousReportId: "asset-old", alreadyChanged: false,
+    } } } as any);
+
+    const result = await AuctioneerService.changeReportType("work-1", "asset-old", "lotListing");
+
+    expect(API.post).toHaveBeenCalledWith("/auctioneer/work-items/work-1/report-type",
+      { reportType: "lotListing", reportId: "asset-old" }, { timeout: 60_000 });
+    expect(result).toEqual({ workItemId: "work-1", reportId: "listing-new", reportType: "lotListing", previousReportId: "asset-old" });
+  });
+
+  it.each([
+    ["no success flag", { data: { workItemId: "work-1", reportType: "lotListing", reportId: "listing-new", previousReportId: "asset-old" } }],
+    ["another type", { success: true, data: { workItemId: "work-1", reportType: "asset", reportId: "listing-new", previousReportId: "asset-old" } }],
+    ["no new report", { success: true, data: { workItemId: "work-1", reportType: "lotListing", previousReportId: "asset-old" } }],
+    ["another job", { success: true, data: { workItemId: "work-2", reportType: "lotListing", reportId: "listing-new", previousReportId: "asset-old" } }],
+  ])("refuses an answer with %s", async (_label, body) => {
+    vi.mocked(API.post).mockResolvedValueOnce({ data: body } as any);
+
+    await expect(AuctioneerService.changeReportType("work-1", "asset-old", "lotListing"))
+      .rejects.toThrow("The report type change was not confirmed.");
+  });
+});
+
+describe("arrivalPhotoSendErrorMessage", () => {
+  const MB = 1024 * 1024;
+  const photos = (count: number, each: number) => Array.from({ length: count }, () => ({ size: each }));
+
+  it("keeps the server's own reason", () => {
+    expect(arrivalPhotoSendErrorMessage({ isAxiosError: true, response: { status: 409, data: { message: "This request was cancelled." } } }, photos(3, MB)))
+      .toBe("This request was cancelled.");
+  });
+
+  it("says the photos are too large, with their size, when the browser reports only a network error", () => {
+    // The gateway's 413 has no CORS headers, so the browser sees no response (Erick, 2026-12-09).
+    const message = arrivalPhotoSendErrorMessage({ isAxiosError: true, request: {}, message: "Network Error" }, photos(9, 4.5 * MB));
+    expect(message).toContain("These 9 photos are 41 MB together, more than the server accepts in one send (32 MB).");
+    expect(message).toContain("Your photos are still here.");
+    expect(arrivalPhotoSendErrorMessage({ isAxiosError: true, response: { status: 413, data: "<html></html>" } }, photos(2, MB)))
+      .toContain("These 2 photos are too large to send together.");
+  });
+
+  it("says the connection was lost, or the send timed out, for a small selection", () => {
+    expect(arrivalPhotoSendErrorMessage({ isAxiosError: true, request: {}, message: "Network Error" }, photos(9, 200_000)))
+      .toContain("The connection was lost while sending");
+    expect(arrivalPhotoSendErrorMessage({ isAxiosError: true, request: {}, code: "ECONNABORTED", message: "timeout of 600000ms exceeded" }, photos(9, 200_000)))
+      .toContain("Sending took longer than 10 minutes");
+  });
+
+  it("gives the error number for any other unreadable answer, and keeps the app's own errors", () => {
+    expect(arrivalPhotoSendErrorMessage({ isAxiosError: true, response: { status: 502, data: "<html></html>" } }, photos(1, MB)))
+      .toContain("The server did not confirm the photos (error 502).");
+    expect(arrivalPhotoSendErrorMessage(new Error("Auctioneer did not confirm all the photos."), photos(9, 5 * MB)))
+      .toBe("Auctioneer did not confirm all the photos.");
   });
 });
