@@ -17,7 +17,15 @@ function fixture(): VehicleDetails {
   ] };
 }
 
-describe("Salvage image-only vehicle detail review", () => {
+describe("Salvage vehicle detail review", () => {
+  it("labels a value filled from the VIN (2026-12-12)", () => {
+    const details = fixture();
+    details.fields.push({ key: "model", label: "Model", value: "Avenger", status: "decoded", evidence: [] });
+    render(<SalvageVehicleDetails details={details} disabled={false} onChange={vi.fn()} />);
+    expect(screen.getByLabelText("Model")).toHaveValue("Avenger");
+    expect(screen.getByRole("heading", { name: "Vehicle details from photos and VIN" })).toBeVisible();
+    expect(screen.getByText("From the VIN (NHTSA decoder)")).toBeInTheDocument();
+  });
   it("uses catalogue categories and unknown-first checkbox controls without assuming false", () => {
     const changed = vi.fn(), details = fixture();
     details.fields.push({ key: "category", label: "Vehicle category", value: null, status: "unknown", evidence: [], type: "select", options: ["Light Duty Pickup Truck", "Utility Vehicle"] });
@@ -63,6 +71,21 @@ describe("Salvage image-only vehicle detail review", () => {
     expect(details.fields[1].value).toBeNull();
     fireEvent.change(screen.getByLabelText("Odometer unit"), { target: { value: "km" } });
     expect(changed.mock.lastCall?.[0].odometerUnit).toBe("km");
+  });
+
+  it("offers Hours even when saved vehicle details list only distance units", () => {
+    const changed = vi.fn();
+    const details = fixture();
+    details.fields = details.fields.map(field => field.key === "odometerUnit"
+      ? { ...field, type: "select", options: ["km", "mi"] }
+      : field);
+    render(<SalvageVehicleDetails details={details} disabled={false} onChange={changed} />);
+    const usageUnit = screen.getByRole("combobox", { name: "Odometer unit" });
+    expect(within(usageUnit).getAllByRole("option").map(option => option.textContent)).toEqual([
+      "Cannot find from image", "Kilometres (km)", "Miles (mi)", "Hours (hr)",
+    ]);
+    fireEvent.change(usageUnit, { target: { value: "hr" } });
+    expect(changed.mock.lastCall?.[0].odometerUnit).toBe("hr");
   });
 
   it("opens only valid original photo IDs and exposes rejected evidence without executable content", () => {

@@ -14,7 +14,7 @@ export interface SalvageVehicleField {
   key: string;
   label: string;
   value: string | null;
-  status: "observed" | "unknown" | "conflict" | "manual";
+  status: "observed" | "unknown" | "conflict" | "manual" | "decoded";
   evidence: SalvageVehicleEvidence[];
   type?: "text" | "number" | "select" | "checkbox";
   options?: string[];
@@ -29,8 +29,26 @@ export interface SalvageVehicleDetails {
   warnings: string[];
 }
 
+/** Filled from the subject's VIN by the public NHTSA vPIC decoder (backend salvageVinDecode.ts). */
+export interface SalvageVinDecode {
+  vin: string;
+  source: "NHTSA vPIC";
+  decodedAt: string;
+  url: string;
+  values: Record<string, string>;
+}
+
 /** Server-owned, auditable assessment. Legacy snapshots without this object stay legacy. */
 export const SALVAGE_ASSESSMENT_VERSION = 2 as const;
+
+/*
+  Usage is a distance (km, mi) for vehicles and an hour-meter reading (hr) for
+  equipment such as tractors (owner 2026-12-11: every Salvage report so far was
+  farm equipment and read "Unavailable", because only km or mi was accepted).
+  Hours and distance measure different things and are never converted into
+  each other.
+*/
+export type SalvageUsageUnit = "km" | "mi" | "hr";
 export type SalvageBasket = "pre_loss" | "as_is";
 export type SalvagePriceBasis = "sold" | "asking" | "reserve" | "current_bid" | "unknown";
 export interface SalvageReference {
@@ -65,7 +83,7 @@ export interface SalvageComparableEvidence {
   trim: string | null;
   powertrain: string | null;
   odometer: number | null;
-  odometerUnit: "km" | "mi" | null;
+  odometerUnit: SalvageUsageUnit | null;
   condition: string | null;
   brand: string | null;
   location: string | null;
@@ -102,6 +120,8 @@ export interface SalvageCostInput {
   amount: number | null;
   referenceIds: string[];
   appraiserReason: string | null;
+  /** Set only on a calculated seller cost that came from the software estimate. */
+  estimate?: SalvageLineEstimate;
 }
 /**
  * "software": the line's quantity or hours are the software's estimate from the
@@ -136,7 +156,7 @@ export interface SalvageAssessmentInputs {
   powertrain: string | null;
   vin: string | null;
   odometer: number | null;
-  odometerUnit: "km" | "mi" | null;
+  odometerUnit: SalvageUsageUnit | null;
   province: string | null;
   market: string | null;
   effectiveDate: string | null;
@@ -159,13 +179,39 @@ export interface SalvageAssessmentInputs {
   suppliedReferences: SalvageReference[];
   overrides: { preLoss: SalvageCostInput | null; asIs: SalvageCostInput | null };
 }
+/*
+  A Salvage report always comes out full (owner, 2026-12-12: "when stuff like
+  this is missing it should still be able to do a full report with a low
+  confidence level"). Missing evidence lowers the confidence and is labelled; it
+  no longer leaves a value or cost "Unavailable":
+  - limited_evidence: one or two eligible comparables (three give supported or
+    provisional), Low confidence;
+  - software_estimate: no comparable qualified, so the software's estimated
+    range is used, Low confidence;
+  - insufficient_evidence: not even an estimate was produced (the research
+    stopped early, or a report researched before this change).
+  Blank labour rates and seller costs use the software's estimates the same way;
+  anything the appraiser enters wins.
+*/
+export type SalvageConfidenceLevel = "High" | "Medium" | "Low";
+export interface SalvageConfidence { level: SalvageConfidenceLevel; reasons: string[] }
+export interface SalvageEstimatedAmount { amount: number; rationale: string }
+export interface SalvageEstimatedValue { amount: number; low: number; high: number; rationale: string }
+export interface SalvageSoftwareEstimates {
+  generatedAt: string;
+  preLoss: SalvageEstimatedValue | null;
+  asIs: SalvageEstimatedValue | null;
+  labourRate: SalvageEstimatedAmount | null;
+  sellerCosts: { fees: SalvageEstimatedAmount | null; transport: SalvageEstimatedAmount | null;
+    storage: SalvageEstimatedAmount | null; disposal: SalvageEstimatedAmount | null };
+}
 export interface SalvageValueConclusion {
   amount: number | null;
   low: number | null;
   high: number | null;
   currency: "CAD";
   priceBasis: "sold" | "asking" | null;
-  status: "supported" | "provisional" | "insufficient_evidence" | "appraiser_override";
+  status: "supported" | "provisional" | "limited_evidence" | "software_estimate" | "insufficient_evidence" | "appraiser_override";
   comparableIds: string[];
   method: string;
   referenceIds: string[];
@@ -192,7 +238,8 @@ export interface SalvageAssessmentV2 {
   valuations: { preLoss: SalvageValueConclusion; asIs: SalvageValueConclusion };
   repairs: {
     parts: (SalvageRepairItem & { total: number | null })[];
-    labour: (SalvageLabourItem & { total: number | null })[];
+    /** rateEstimated: the line used the software's labour rate (no rate was entered). */
+    labour: (SalvageLabourItem & { total: number | null; rateEstimated?: boolean })[];
     charges: SalvageCostInput[];
     partsTotal: number | null; labourTotal: number | null; chargesTotal: number | null;
     knownSubtotal: number; total: number | null; status: "complete" | "incomplete";
@@ -201,6 +248,10 @@ export interface SalvageAssessmentV2 {
     knownDeductions: number; total: number | null; status: "complete" | "incomplete"; formula: string };
   limitations: SalvageLimitation[];
   research: Record<string, unknown>;
+  /** Absent on reports researched before 2026-12-12. */
+  confidence?: SalvageConfidence;
+  softwareEstimates?: SalvageSoftwareEstimates;
+  vinDecode?: SalvageVinDecode;
 }
 
 /** A structural display guard; the backend alone verifies/calculates this object. */

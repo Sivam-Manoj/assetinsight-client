@@ -24,11 +24,11 @@ function assessment(): SalvageAssessmentV2 {
     limitations: [{ code: "REPAIR_ESTIMATE_INCOMPLETE", message: "Repair costs need supporting evidence.", severity: "warning", acknowledgementRequired: true }], research: {},
   };
 }
-function setup(saved = assessment(), disabled = false) {
+function setup(saved = assessment(), disabled = false, photos = ["https://assetinsight.pro/photo.jpg"]) {
   const changed = vi.fn();
   function Harness() {
     const [inputs, setInputs] = useState<Partial<SalvageAssessmentInputs>>(saved.inputs);
-    return <SalvageAssessmentEditor assessment={saved} inputs={inputs} disabled={disabled} photos={["https://assetinsight.pro/photo.jpg"]}
+    return <SalvageAssessmentEditor assessment={saved} inputs={inputs} disabled={disabled} photos={photos}
       onChange={(next) => { changed(next); setInputs(next); }} />;
   }
   render(<Harness />);
@@ -131,6 +131,35 @@ describe("canonical Canadian salvage review editor", () => {
     expect(screen.queryByText("Software estimate – check")).not.toBeInTheDocument();
   });
 
+  it("shows the confidence, its reasons and the software's estimates for blank fields (2026-12-12)", () => {
+    const saved = assessment();
+    saved.valuations.asIs = { ...conclusion, amount: 900, priceBasis: null, status: "software_estimate", method: "Software estimate (low confidence): Similar sedans." };
+    saved.confidence = { level: "Low", reasons: ["The as-is salvage value is a software estimate; no comparable sale or listing qualified."] };
+    saved.softwareEstimates = { generatedAt: "2026-12-12T00:00:00.000Z", preLoss: null, asIs: { amount: 900, low: 600, high: 1200, rationale: "Similar sedans." },
+      labourRate: { amount: 125, rationale: "Typical rate." }, sellerCosts: { fees: { amount: 150, rationale: "Seller fee." }, transport: null, storage: null, disposal: null } };
+    saved.inputs.labourItems = [{ description: "Fit hood", hours: 4, rate: null, referenceIds: [], appraiserReason: null }];
+    const changed = setup(saved);
+    expect(screen.getByTestId("saved-confidence")).toHaveTextContent("Low");
+    expect(screen.getByLabelText("Why the confidence is not high")).toHaveTextContent("software estimate");
+    expect(screen.getByText(/software estimate$/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Labour rate (CAD/hour)")).toHaveAttribute("placeholder", "125");
+    expect(screen.getByLabelText("Labour 1 hourly rate (CAD)")).toHaveAttribute("placeholder", "125");
+    expect(screen.getByText(/Fees · Software estimate: \$150\.00/)).toBeInTheDocument();
+    expect(screen.getByText(/Transport · Not established/)).toBeInTheDocument();
+    const fees = screen.getByLabelText("Seller fees amount (CAD)");
+    expect(fees).toHaveAccessibleDescription(/Leave blank to use the software estimate/);
+    expect(screen.getByLabelText("Seller transport amount (CAD)")).toHaveAccessibleDescription(/Blank is unknown/);
+    fireEvent.change(fees, { target: { value: "0" } });
+    expect(changed.mock.lastCall?.[0].sellerCosts.fees.amount).toBe(0);
+    expect(screen.queryByText(/Fees · Software estimate/)).not.toBeInTheDocument();
+    fireEvent.change(fees, { target: { value: "" } });
+    expect(changed.mock.lastCall?.[0].sellerCosts.fees.amount).toBeNull();
+    expect(screen.getByText(/Fees · Software estimate: \$150\.00/)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Labour rate (CAD/hour)"), { target: { value: "135" } });
+    expect(screen.getByLabelText("Labour 1 hourly rate (CAD)")).toHaveAttribute("placeholder", "135");
+    expect(changed.mock.lastCall?.[0]).not.toHaveProperty("softwareEstimates");
+  });
+
   it("sets the report's labour rate for labour lines without their own rate", () => {
     const saved = assessment();
     saved.inputs.labourItems = [softwareLabour(), { description: "Fit grille", hours: 1, rate: 110, referenceIds: [], appraiserReason: "Shop quote." }];
@@ -160,12 +189,22 @@ describe("canonical Canadian salvage review editor", () => {
     expect(changed.mock.lastCall?.[0].overrides.asIs).toBeNull();
   });
 
-  it("adds attributed source records with only uploaded photo IDs and safe link feedback", () => {
+  it("opens an evidence picker for 500 photos without mounting 500 checkboxes per closed source", async () => {
+    const changed = setup(assessment(), false, Array.from({ length: 500 }, (_, i) => `photo-${i}.jpg`));
+    fireEvent.click(screen.getByRole("button", { name: "Add evidence reference", hidden: true }));
+    expect(screen.queryByLabelText("Reference 1 uploaded photos: photo-500")).toBeNull();
+    fireEvent.click(screen.getByText("Reference 1 uploaded photos (0)"));
+    fireEvent.click(await screen.findByLabelText("Reference 1 uploaded photos: photo-500"));
+    expect(changed.mock.lastCall?.[0].suppliedReferences[0].photoIds).toEqual(["photo-500"]);
+  });
+
+  it("adds attributed source records with only uploaded photo IDs and safe link feedback", async () => {
     const changed = setup();
     fireEvent.click(screen.getByRole("button", { name: "Add evidence reference", hidden: true }));
     fireEvent.change(screen.getByLabelText("Reference 1 title"), { target: { value: "Ontario vehicle registration" } });
     fireEvent.change(screen.getByLabelText("Reference 1 kind"), { target: { value: "photo" } });
-    fireEvent.click(screen.getByLabelText("Reference 1 uploaded photos: photo-001"));
+    fireEvent.click(screen.getByText("Reference 1 uploaded photos (0)"));
+    fireEvent.click(await screen.findByLabelText("Reference 1 uploaded photos: photo-001"));
     expect(screen.queryByLabelText("Reference 1 uploaded photos: photo-050")).not.toBeInTheDocument();
     expect(changed.mock.lastCall?.[0].suppliedReferences[0]).toMatchObject({ kind: "photo", photoIds: ["photo-001"], title: "Ontario vehicle registration" });
     const generatedId = changed.mock.lastCall?.[0].suppliedReferences[0].id;
@@ -187,6 +226,14 @@ describe("canonical Canadian salvage review editor", () => {
     expect(changed.mock.lastCall?.[0].suppliedComparables[0]).toMatchObject({ title: "2018 Ford F-150", priceBasis: "current_bid", price: 5000, verification: "appraiser_supplied", eligible: false, adjustments: [expect.objectContaining({ amount: -1000 })] });
     expect(screen.queryByLabelText(/verification/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("saved-as-is-value")).toHaveTextContent("12,000.00");
+  });
+
+  it("records a supplied comparable's usage in hours", () => {
+    const changed = setup();
+    fireEvent.click(screen.getByRole("button", { name: "Add supplied comparable", hidden: true }));
+    fireEvent.change(screen.getByLabelText("Comparable 1 odometer"), { target: { value: "5200" } });
+    fireEvent.change(screen.getByLabelText("Comparable 1 odometer unit"), { target: { value: "hr" } });
+    expect(changed.mock.lastCall?.[0].suppliedComparables[0]).toMatchObject({ odometer: 5200, odometerUnit: "hr" });
   });
 
   it("disables every editable field and mutation while report processing or saving is active", () => {
